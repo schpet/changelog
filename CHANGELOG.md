@@ -5,6 +5,8 @@
 ### Fixed
 
 - support multiline changelog entries
+- `release` now only inserts the new version heading and advances the `[Unreleased]` compare link, instead of rewriting the file: heading brackets, link definitions and prose under the unreleased heading are kept
+- `fmt` and `add` no longer strip heading brackets, delete link definitions, or drop prose before the first `###` section, and refuse to write if formatting would lose a line
 
 ## [1.0.0] - 2025-02-17
 

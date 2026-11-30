@@ -88,6 +88,8 @@ $ changelog release 1.0.0 --date 2025-01-01
 Released version 1.0.0
 ```
 
+releasing only adds the new version heading under the unreleased one, in the same style (`## [1.0.0]` or `## 1.0.0`). if the changelog has an `[Unreleased]: …/compare/v0.9.0...HEAD` link, it is moved to the new version and a `[1.0.0]: …/compare/v0.9.0...v1.0.0` link is added. the rest of the file is left as is.
+
 ### reviewing changes
 
 interactively review git commits and add them to the changelog (similar to `git rebase -i`):
