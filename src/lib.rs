@@ -41,9 +41,10 @@ use git2::Repository;
 use indexmap::IndexMap;
 use parse_changelog::{Parser, Release};
 use similar::{ChangeTag, TextDiff};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 
@@ -300,7 +301,7 @@ impl Changelog {
         // Parse empty changelog to get default structure
         let parser = Parser::new();
         let changelog = parser
-            .parse("# Changelog\n## [Unreleased]")
+            .parse("# Changelog\n## Unreleased")
             .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
 
         // Format and write the changelog
@@ -434,6 +435,12 @@ impl Changelog {
 
         // Generate new content
         let new_content = changelog_to_markdown(&changelog, &old_content, None);
+        ensure_no_content_lost(
+            &changelog,
+            &old_content,
+            &new_content,
+            github_links_enabled(),
+        )?;
 
         // Write new content
         fs::write(&self.path, &new_content)?;
@@ -459,7 +466,9 @@ impl Changelog {
             .parse(&content)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        fs::write(&self.path, changelog_to_markdown(&parsed, &content, None))?;
+        let formatted = changelog_to_markdown(&parsed, &content, None);
+        ensure_no_content_lost(&parsed, &content, &formatted, github_links_enabled())?;
+        fs::write(&self.path, formatted)?;
         println!("Formatted CHANGELOG.md");
         Ok(())
     }
@@ -521,67 +530,13 @@ impl Changelog {
             version_or_type.to_string()
         };
 
+        let date = match date {
+            Some(d) => d.to_string(),
+            None => Local::now().format("%Y-%m-%d").to_string(),
+        };
         let content = fs::read_to_string(&self.path)?;
-        let parser = Parser::new();
-        let mut changelog = parser
-            .parse(&content)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        let unreleased = match changelog.shift_remove("Unreleased") {
-            Some(r) => r,
-            None => {
-                return Err(io::Error::new(
-                    ErrorKind::NotFound,
-                    "No unreleased section found",
-                ))
-            }
-        };
-        let new_title = if let Some(d) = date {
-            format!("[{}] - {}", version_str, d)
-        } else {
-            let today = Local::now().format("%Y-%m-%d").to_string();
-            format!("[{}] - {}", version_str, today)
-        };
-        let new_release_key: &'static str = Box::leak(new_title.clone().into_boxed_str());
-        let mut released = unreleased;
-        released.title = new_release_key;
-        let default_unreleased = {
-            let dummy = r#"# Changelog
-## [Unreleased]
-### Added
-
-### Changed
-
-### Deprecated
-
-### Removed
-
-### Fixed
-
-### Security
-"#;
-            let mut dummy_changelog = Parser::new()
-                .parse(dummy)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-            let default_unreleased =
-                dummy_changelog.shift_remove("Unreleased").ok_or_else(|| {
-                    io::Error::new(
-                        ErrorKind::InvalidData,
-                        "Failed to parse default unreleased section",
-                    )
-                })?;
-            default_unreleased
-        };
-        let mut new_changelog = indexmap::IndexMap::new();
-        new_changelog.insert("Unreleased", default_unreleased);
-        let new_release_key: &'static str = Box::leak(new_title.clone().into_boxed_str());
-        new_changelog.insert(new_release_key, released);
-        for (k, v) in changelog.into_iter() {
-            new_changelog.insert(k, v);
-        }
-        fs::write(
-            &self.path,
-            changelog_to_markdown(&new_changelog, &content, None),
-        )?;
+        let new_content = release_content(&content, &version_str, &date)?;
+        fs::write(&self.path, new_content)?;
         println!("Released version {}", version_str);
         Ok(())
     }
@@ -944,25 +899,549 @@ impl Changelog {
     }
 }
 
-fn remove_markdown_links(content: &str, versions: &[String]) -> String {
-    content
+fn invalid_data(message: String) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+/// The line terminator of `line` (`"\r\n"`, `"\n"`, or `""` for an unterminated last line).
+fn line_ending(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// The newline style to use for text added to `content`.
+fn newline_style(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Lines of `content` with their terminators, paired with their byte offsets.
+fn lines_with_offsets(content: &str) -> impl Iterator<Item = (usize, &str)> {
+    content.split_inclusive('\n').scan(0, |offset, line| {
+        let start = *offset;
+        *offset += line.len();
+        Some((start, line))
+    })
+}
+
+/// Tracks fenced code blocks and HTML comments, so that examples inside them are not mistaken for
+/// changelog headings or link definitions.
+#[derive(Default)]
+struct MarkdownScanner {
+    /// Fence character and length of the currently open code fence.
+    open_fence: Option<(char, usize)>,
+    in_comment: bool,
+}
+
+impl MarkdownScanner {
+    /// Feeds the next line, returning whether it is markup that can hold a heading or link
+    /// definition: outside code fences and HTML comments, and indented by at most three spaces
+    /// (fence delimiter lines count as code).
+    fn is_markdown(&mut self, line: &str) -> bool {
+        let text = line.trim_end_matches(['\n', '\r']);
+        let unindented = text.trim_start_matches(' ');
+        let fence = if text.len() - unindented.len() > 3 {
+            None
+        } else {
+            code_fence(unindented)
+        };
+        if let Some((open_char, open_len)) = self.open_fence {
+            if let Some((fence_char, fence_len)) = fence {
+                if fence_char == open_char
+                    && fence_len >= open_len
+                    && unindented[fence_len..].trim().is_empty()
+                {
+                    self.open_fence = None;
+                }
+            }
+            return false;
+        }
+        let starts_in_comment = self.in_comment;
+        if !starts_in_comment {
+            if let Some(fence) = fence {
+                self.open_fence = Some(fence);
+                return false;
+            }
+            if text.len() - unindented.len() > 3 {
+                // Indented code (or deeply nested text): never a heading or definition, and
+                // comment markers in it are literal.
+                return false;
+            }
+        }
+        let text = without_code_spans(text);
+        self.in_comment = match (text.rfind("<!--"), text.rfind("-->")) {
+            (Some(open), Some(close)) => open > close,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => self.in_comment,
+        };
+        !starts_in_comment
+    }
+}
+
+/// `line` with inline code spans removed, so that markers quoted in code (such as `` `<!--` ``)
+/// are not taken for markup.
+fn without_code_spans(line: &str) -> String {
+    let mut output = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let ticks = rest[open..].len() - rest[open..].trim_start_matches('`').len();
+        let after_open = &rest[open + ticks..];
+        let delimiter = &rest[open..open + ticks];
+        match after_open.find(delimiter) {
+            Some(close) => {
+                output.push_str(&rest[..open]);
+                rest = &after_open[close + ticks..];
+            }
+            None => break,
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+/// The fence character and length when `line` (already unindented) opens or closes a code fence.
+fn code_fence(line: &str) -> Option<(char, usize)> {
+    let fence_char = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let fence_len = line.chars().take_while(|c| *c == fence_char).count();
+    // A backtick fence's info string cannot contain backticks; such a line is an inline code span.
+    let is_code_span = fence_char == '`' && line[fence_len..].contains('`');
+    (fence_len >= 3 && !is_code_span).then_some((fence_char, fence_len))
+}
+
+/// A link reference definition starting on one line, such as `[1.0.0]: https://...`.
+struct LinkDefinition<'a> {
+    label: &'a str,
+    /// Byte range of the destination within the line; empty when the destination is not on the
+    /// same line as the label.
+    destination: Range<usize>,
+    /// Whether the whole definition (destination and any title) is on this line.
+    single_line: bool,
+}
+
+fn parse_link_definition(line: &str) -> Option<LinkDefinition<'_>> {
+    let text = line.trim_end_matches(['\n', '\r']);
+    let indent = text.len() - text.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = text[indent..].strip_prefix('[')?;
+    let label_len = rest.find(']')?;
+    let label = &rest[..label_len];
+    if label.trim().is_empty() || label.contains('[') {
+        return None;
+    }
+    let after_colon = rest[label_len + 1..].strip_prefix(':')?;
+    let destination_text = after_colon.trim_start_matches([' ', '\t']);
+    let destination_len = if destination_text.starts_with('<') {
+        destination_text.find('>')? + 1
+    } else {
+        destination_text
+            .find([' ', '\t'])
+            .unwrap_or(destination_text.len())
+    };
+    // Anything after the destination must be a link title, otherwise this is prose.
+    let after_destination = destination_text[destination_len..].trim();
+    let title_closed = match after_destination.chars().next() {
+        None => true,
+        Some(open @ ('"' | '\'' | '(')) => {
+            let close = if open == '(' { ')' } else { open };
+            after_destination.len() >= 2 && after_destination.ends_with(close)
+        }
+        Some(_) => return None,
+    };
+    let start = text.len() - destination_text.len();
+    Some(LinkDefinition {
+        label: label.trim(),
+        destination: start..start + destination_len,
+        single_line: destination_len > 0 && title_closed,
+    })
+}
+
+/// A replacement of `range` in a source string.
+struct Edit {
+    range: Range<usize>,
+    replacement: String,
+}
+
+impl Edit {
+    fn insert(at: usize, text: String) -> Self {
+        Edit {
+            range: at..at,
+            replacement: text,
+        }
+    }
+}
+
+fn apply_edits(content: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|edit| edit.range.start);
+    for pair in edits.windows(2) {
+        assert!(
+            pair[0].range.end <= pair[1].range.start && pair[0].range != pair[1].range,
+            "release edits must not overlap"
+        );
+    }
+    let mut output = content.to_string();
+    for edit in edits.into_iter().rev() {
+        output.replace_range(edit.range, &edit.replacement);
+    }
+    output
+}
+
+/// Cuts a release by inserting a heading for `version` under the Unreleased heading and, when the
+/// changelog has an `[Unreleased]` link definition, pointing it at the new tag and adding a compare
+/// link for `version`. Every other byte of `content` is kept.
+fn release_content(content: &str, version: &str, date: &str) -> io::Result<String> {
+    if date.contains(['\n', '\r']) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Release date must be a single line",
+        ));
+    }
+    let changelog = Parser::new()
+        .parse(content)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    if changelog.contains_key(version) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("Version {} already exists in the changelog", version),
+        ));
+    }
+    let unreleased = changelog
+        .get("Unreleased")
+        .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "No unreleased section found"))?;
+    let released_versions: Vec<&str> = changelog
+        .keys()
+        .copied()
+        .filter(|key| *key != "Unreleased")
+        .collect();
+
+    let mut edits = vec![release_heading_edit(
+        content,
+        unreleased.title,
+        version,
+        date,
+    )?];
+    edits.extend(release_link_edits(content, &released_versions, version)?);
+    let released = apply_edits(content, edits);
+
+    let parsed = Parser::new()
+        .parse(&released)
+        .expect("a released changelog must still parse");
+    assert!(
+        parsed
+            .get("Unreleased")
+            .is_some_and(|release| release.notes.is_empty()),
+        "the Unreleased section must be empty after a release"
+    );
+    assert!(
+        parsed.contains_key(version),
+        "the released version must be in the changelog"
+    );
+    Ok(released)
+}
+
+/// Inserts the heading for `version` directly below the Unreleased heading, whose title the parser
+/// borrowed from `content`, so the Unreleased notes become the new version's notes.
+fn release_heading_edit(
+    content: &str,
+    unreleased_title: &str,
+    version: &str,
+    date: &str,
+) -> io::Result<Edit> {
+    let title_start = unreleased_title
+        .as_ptr()
+        .addr()
+        .checked_sub(content.as_ptr().addr())
+        .filter(|start| start + unreleased_title.len() <= content.len())
+        .expect("the parsed Unreleased title must point into the changelog");
+    let title_end = title_start + unreleased_title.len();
+    let line_start = content[..title_start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = content[title_end..]
+        .find('\n')
+        .map_or(content.len(), |i| title_end + i + 1);
+    let heading_line = &content[line_start..line_end];
+    if !heading_line.trim_start_matches(' ').starts_with('#') {
+        return Err(invalid_data(format!(
+            "Unsupported Unreleased heading {:?}: use an ATX heading such as `## [Unreleased]`",
+            heading_line.trim_end()
+        )));
+    }
+    // parse-changelog only knows backtick fences, so an example in a `~~~` fence can look like
+    // the Unreleased heading.
+    let mut scanner = MarkdownScanner::default();
+    let heading_is_markdown = lines_with_offsets(content)
+        .map(|(offset, line)| (offset, scanner.is_markdown(line)))
+        .find(|(offset, _)| *offset == line_start)
+        .is_some_and(|(_, is_markdown)| is_markdown);
+    if !heading_is_markdown {
+        return Err(invalid_data(format!(
+            "The Unreleased heading {:?} is inside a code block or comment",
+            heading_line.trim_end()
+        )));
+    }
+    let terminator = line_ending(heading_line);
+    let nl = if terminator.is_empty() {
+        newline_style(content)
+    } else {
+        terminator
+    };
+
+    let new_title = if unreleased_title.starts_with('[') {
+        format!("[{}] - {}", version, date)
+    } else {
+        format!("{} - {}", version, date)
+    };
+    let new_heading = format!(
+        "{}{}{}",
+        &content[line_start..title_start],
+        new_title,
+        &content[title_end..line_end - terminator.len()]
+    );
+
+    let after = &content[line_end..];
+    let next_line = after.split_inclusive('\n').next();
+    let edit = match next_line {
+        None if terminator.is_empty() => Edit::insert(line_end, format!("{nl}{nl}{new_heading}")),
+        None => Edit::insert(line_end, format!("{nl}{new_heading}{nl}")),
+        Some(next) if next.trim().is_empty() && !line_ending(next).is_empty() => {
+            let insert_at = line_end + next.len();
+            if insert_at == content.len() {
+                Edit::insert(insert_at, format!("{new_heading}{nl}"))
+            } else {
+                Edit::insert(insert_at, format!("{new_heading}{nl}{nl}"))
+            }
+        }
+        Some(_) => Edit::insert(line_end, format!("{nl}{new_heading}{nl}{nl}")),
+    };
+    Ok(edit)
+}
+
+/// Points the `[Unreleased]` link definition at the new tag and adds a definition for `version`
+/// right after it. Does nothing when there is no `[Unreleased]` definition.
+fn release_link_edits(
+    content: &str,
+    released_versions: &[&str],
+    version: &str,
+) -> io::Result<Vec<Edit>> {
+    let lines: Vec<(usize, &str)> = lines_with_offsets(content).collect();
+    let mut scanner = MarkdownScanner::default();
+    let mut unreleased_definitions = Vec::new();
+    for (index, &(_, line)) in lines.iter().enumerate() {
+        if !scanner.is_markdown(line) {
+            continue;
+        }
+        let Some(definition) = parse_link_definition(line) else {
+            continue;
+        };
+        if definition.label.eq_ignore_ascii_case(version) {
+            return Err(invalid_data(format!(
+                "A link definition for [{}] already exists",
+                definition.label
+            )));
+        }
+        if definition.label.eq_ignore_ascii_case("Unreleased") {
+            unreleased_definitions.push((index, definition));
+        }
+    }
+    let (index, definition) = match unreleased_definitions.len() {
+        0 => return Ok(Vec::new()),
+        1 => unreleased_definitions.remove(0),
+        _ => {
+            return Err(invalid_data(
+                "The changelog has more than one [Unreleased] link definition".to_string(),
+            ))
+        }
+    };
+
+    let (offset, line) = lines[index];
+    if !definition.single_line {
+        return Err(invalid_data(format!(
+            "Cannot update {:?}: write the link definition on a single line",
+            line.trim_end()
+        )));
+    }
+    if let Some((_, next)) = lines.get(index + 1) {
+        if next.trim_start().starts_with(['"', '\'', '(']) {
+            return Err(invalid_data(format!(
+                "Cannot update {:?}: put the link title on the same line as the URL",
+                line.trim_end()
+            )));
+        }
+    }
+
+    let destination = &line[definition.destination.clone()];
+    let angle_bracketed = destination
+        .strip_prefix('<')
+        .and_then(|d| d.strip_suffix('>'));
+    let url = angle_bracketed.unwrap_or(destination);
+    let (unreleased_url, version_url) = advance_compare_links(url, released_versions, version)?;
+    let delimit = |url: String| {
+        if angle_bracketed.is_some() {
+            format!("<{}>", url)
+        } else {
+            url
+        }
+    };
+    let (unreleased_url, version_url) = (delimit(unreleased_url), delimit(version_url));
+    let indent = &line[..line.len() - line.trim_start_matches(' ').len()];
+    let new_definition = format!("{}[{}]: {}", indent, version, version_url);
+    let terminator = line_ending(line);
+    let line_end = offset + line.len();
+    let insertion = if terminator.is_empty() {
+        format!("{}{}", newline_style(content), new_definition)
+    } else {
+        format!("{}{}", new_definition, terminator)
+    };
+    Ok(vec![
+        Edit {
+            range: offset + definition.destination.start..offset + definition.destination.end,
+            replacement: unreleased_url,
+        },
+        Edit::insert(line_end, insertion),
+    ])
+}
+
+/// Given the `[Unreleased]` URL, returns the new `[Unreleased]` URL and the URL for `version`.
+///
+/// The URL must compare from the tag of a version in the changelog. That is usually the latest
+/// one, but not always: projects that publish prereleases often keep comparing from the last
+/// stable tag, so the new version's link spans every prerelease.
+fn advance_compare_links(
+    url: &str,
+    released_versions: &[&str],
+    version: &str,
+) -> io::Result<(String, String)> {
+    // The formatter links a lone Unreleased section to this placeholder tag in GitHub mode.
+    if released_versions.is_empty() {
+        if let Some(base) = url.strip_suffix("/releases/tag/vUnreleased") {
+            return Ok((
+                format!("{}/compare/v{}...HEAD", base, version),
+                format!("{}/releases/tag/v{}", base, version),
+            ));
+        }
+    }
+    let unsupported = || {
+        invalid_data(format!(
+            "Cannot update the [Unreleased] link {}: expected a URL ending in /compare/<previous tag>...HEAD",
+            url
+        ))
+    };
+    let stem = url.strip_suffix("...HEAD").ok_or_else(unsupported)?;
+    let compare_at = stem.rfind("/compare/").ok_or_else(unsupported)?;
+    let base = &stem[..compare_at + "/compare/".len()];
+    let previous_tag = &stem[base.len()..];
+    if previous_tag.is_empty() || previous_tag.contains("..") {
+        return Err(unsupported());
+    }
+    // The longest matching version wins: tag v2.0.0-1.0.0 is version 2.0.0-1.0.0, not 1.0.0.
+    let released_tag_prefix = released_versions
+        .iter()
+        .filter_map(|released| {
+            previous_tag
+                .strip_suffix(released)
+                .filter(|prefix| !prefix.ends_with(|c: char| c.is_ascii_digit() || c == '.'))
+        })
+        .min_by_key(|prefix| prefix.len());
+    let tag_prefix = match released_tag_prefix {
+        Some(prefix) => prefix,
+        None if !released_versions.is_empty() => {
+            return Err(invalid_data(format!(
+                "Cannot update the [Unreleased] link {}: it compares from {}, which is not the tag of a version in the changelog",
+                url, previous_tag
+            )))
+        }
+        None if semver::Version::parse(previous_tag).is_ok() => "",
+        None if previous_tag
+            .strip_prefix('v')
+            .is_some_and(|v| semver::Version::parse(v).is_ok()) =>
+        {
+            "v"
+        }
+        None => {
+            return Err(invalid_data(format!(
+                "Cannot update the [Unreleased] link {}: {} is not a version tag",
+                url, previous_tag
+            )))
+        }
+    };
+    let new_tag = format!("{}{}", tag_prefix, version);
+    Ok((
+        format!("{}{}...HEAD", base, new_tag),
+        format!("{}{}...{}", base, previous_tag, new_tag),
+    ))
+}
+
+/// Whether formatting brackets version headings and regenerates GitHub compare links.
+fn github_links_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_GITHUB_REPO.with(|cell| cell.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        infer_github_repo().is_some()
+    }
+}
+
+/// The reference label a release heading links to: its title's version part without brackets,
+/// e.g. `v1.0.0` for `## [v1.0.0] - 2024-04-04`.
+fn title_link_label(title: &str) -> &str {
+    match title
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+    {
+        Some((label, _)) => label,
+        None => title
+            .split_once(" - ")
+            .map_or(title, |(version, _)| version),
+    }
+}
+
+/// Whether `label` names a link the formatter regenerates in GitHub mode: one per release.
+fn is_managed_link_label(label: &str, changelog: &IndexMap<&str, Release>) -> bool {
+    changelog
+        .values()
+        .any(|release| title_link_label(release.title).eq_ignore_ascii_case(label))
+}
+
+fn remove_managed_link_definitions(notes: &str, changelog: &IndexMap<&str, Release>) -> String {
+    let mut scanner = MarkdownScanner::default();
+    notes
         .lines()
         .filter(|line| {
-            let line = line.trim_start();
-            if !line.starts_with('[') || !line.contains("]: ") {
-                return true;
-            }
-            // Extract the link text between [ and ]
-            if let Some(link_text) = line.split(']').next() {
-                let link_text = &link_text[1..]; // Remove the leading [
-                                                 // Only remove if it matches a version
-                !versions.iter().any(|v| v == link_text)
-            } else {
-                true
-            }
+            !(scanner.is_markdown(line)
+                && parse_link_definition(line).is_some_and(|definition| {
+                    definition.single_line && is_managed_link_label(definition.label, changelog)
+                }))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Wraps the version in a release title in brackets, keeping everything after it.
+fn bracketed_title(title: &str) -> String {
+    let (version, rest) = match title.split_once(" - ") {
+        Some((version, rest)) => (version, Some(rest)),
+        None => (title, None),
+    };
+    let version = if version.starts_with('[') {
+        version.to_string()
+    } else {
+        format!("[{}]", version)
+    };
+    match rest {
+        Some(rest) => format!("{} - {}", version, rest),
+        None => version,
+    }
 }
 
 fn changelog_to_markdown(
@@ -970,171 +1449,180 @@ fn changelog_to_markdown(
     original: &str,
     _git_range_url: Option<&str>,
 ) -> String {
-    // Extract header (everything before first h2)
-    let header = extract_header(original).unwrap_or_else(|| "# Changelog\n\n".to_string());
+    let add_links = github_links_enabled();
+    let header = extract_header(original, changelog.values().next().map(|r| r.title));
+    let header = if add_links {
+        remove_managed_link_definitions(header, changelog)
+    } else {
+        header.to_string()
+    };
     let mut output = header.trim_end().to_string();
-    output.push_str("\n\n");
-
     let mut version_links = Vec::new();
 
-    // Generate version sections
-    for (_version, release) in changelog {
-        if !release.notes.contains("# Changelog") {
-            // Remove any existing markdown links from the notes
-            let cleaned_notes = remove_markdown_links(release.notes, &version_links);
-            let mut lines: Vec<_> = cleaned_notes.lines().collect();
-            if let Some(pos) = lines.iter().position(|line| line.trim().starts_with("## ")) {
-                lines.drain(pos..=pos);
-                while pos < lines.len() && lines[pos].trim().is_empty() {
-                    lines.remove(pos);
-                }
-            }
-            if !output.ends_with("\n\n") {
-                output.push_str("\n");
-            }
-            // Determine if we'll have GitHub links
-            #[cfg(test)]
-            let has_github = TEST_GITHUB_REPO.with(|cell| cell.borrow().is_some());
-            #[cfg(not(test))]
-            let has_github = infer_github_repo().is_some();
-
-            let title = if has_github {
-                // Always keep or add brackets when we have GitHub links
-                let version_part = release.title.split(" - ").next().unwrap_or(&release.title);
-                let version_bracketed = if !version_part.starts_with('[') {
-                    format!("[{}]", version_part)
-                } else {
-                    version_part.to_string()
-                };
-
-                if release.title.contains(" - ") {
-                    format!(
-                        "{} - {}",
-                        version_bracketed,
-                        release.title.split(" - ").nth(1).unwrap()
-                    )
-                } else {
-                    version_bracketed
-                }
-            } else {
-                release.title.replace("[", "").replace("]", "")
-            };
-            output.push_str(&format!("## {}\n\n", title));
-            let mut filtered_sections = Vec::new();
-            let mut current_section_header = "";
-            let mut current_section_lines = Vec::new();
-            for line in lines {
-                if line.trim().starts_with("### ") {
-                    if !current_section_header.is_empty() {
-                        let content_exists = current_section_lines
-                            .iter()
-                            .any(|l: &&str| !l.trim().is_empty() && !l.trim().starts_with('#'));
-                        if content_exists {
-                            filtered_sections.push(current_section_header.to_string());
-                            filtered_sections.extend(
-                                current_section_lines
-                                    .clone()
-                                    .into_iter()
-                                    .map(|s| s.to_string()),
-                            );
-                        }
-                    }
-                    current_section_header = line;
-                    current_section_lines.clear();
-                } else {
-                    current_section_lines.push(line);
-                }
-            }
-            if !current_section_header.is_empty() {
-                let content_exists = current_section_lines
-                    .iter()
-                    .any(|l: &&str| !l.trim().is_empty() && !l.trim().starts_with('#'));
-                if content_exists {
-                    filtered_sections.push(current_section_header.to_string());
-                    filtered_sections
-                        .extend(current_section_lines.into_iter().map(|s| s.to_string()));
-                }
-            }
-            if !filtered_sections.is_empty() {
-                output.push_str(&filtered_sections.join("\n"));
-                output.push_str("\n");
-            }
-
-            // Extract version for link
-            if let Some(version) = release.title.split_whitespace().next() {
-                version_links.push(version.trim_matches(|c| c == '[' || c == ']').to_string());
-            }
-        }
-    }
-
-    // Remove any existing version link definitions from the output.
-    {
-        let mut lines: Vec<&str> = output.lines().collect();
-        while let Some(last) = lines.last() {
-            if last.trim().starts_with('[') {
-                lines.pop();
-            } else {
-                break;
-            }
-        }
-        output = lines.join("\n");
-    }
-
-    // Add version links if we can infer GitHub repo
-    #[cfg(test)]
-    let should_add_links = TEST_GITHUB_REPO.with(|cell| {
-        // Only add links if test repo is Some
-        cell.borrow().is_some()
-    });
-    #[cfg(not(test))]
-    let should_add_links = infer_github_repo().is_some();
-
-    if should_add_links && !version_links.is_empty() {
-        if output.ends_with("\n") {
-            output.push_str("\n");
+    for (version, release) in changelog {
+        let notes = if add_links {
+            remove_managed_link_definitions(release.notes, changelog)
         } else {
+            release.notes.to_string()
+        };
+        if !output.is_empty() {
+            output.truncate(output.trim_end().len());
             output.push_str("\n\n");
         }
-        for (i, version) in version_links.iter().enumerate() {
+        let title = if add_links {
+            bracketed_title(release.title)
+        } else {
+            release.title.to_string()
+        };
+        output.push_str(&format!("## {}\n\n", title));
+
+        // Keep text before the first category, and every category that has content.
+        let mut kept_lines: Vec<&str> = Vec::new();
+        let mut section_header: Option<&str> = None;
+        let mut section_lines: Vec<&str> = Vec::new();
+        let mut scanner = MarkdownScanner::default();
+        for line in notes.lines() {
+            if scanner.is_markdown(line) && line.trim_start_matches(' ').starts_with("### ") {
+                keep_section(section_header, &mut section_lines, &mut kept_lines);
+                section_header = Some(line);
+            } else {
+                section_lines.push(line);
+            }
+        }
+        keep_section(section_header, &mut section_lines, &mut kept_lines);
+        if !kept_lines.is_empty() {
+            output.push_str(&kept_lines.join("\n"));
+            output.push('\n');
+        }
+
+        version_links.push((title_link_label(release.title).to_string(), *version));
+    }
+
+    if add_links && !version_links.is_empty() {
+        output.truncate(output.trim_end().len());
+        output.push_str("\n\n");
+        for (i, (label, version)) in version_links.iter().enumerate() {
             let url = if let Some((owner, repo)) = infer_github_repo() {
                 let base = format!("https://github.com/{}/{}", owner, repo);
                 if i + 1 >= version_links.len() {
                     // For first release, link to the release tag
                     format!("{}/releases/tag/v{}", base, version)
-                } else if version == "Unreleased" {
+                } else if *version == "Unreleased" {
                     // For unreleased, compare with latest version
-                    format!("{}/compare/v{}...HEAD", base, version_links[i + 1])
+                    format!("{}/compare/v{}...HEAD", base, version_links[i + 1].1)
                 } else {
                     // For other versions, compare with previous version
-                    let prev_ver = format!("v{}", version_links[i + 1]);
+                    let prev_ver = format!("v{}", version_links[i + 1].1);
                     format!("{}/compare/{}...v{}", base, prev_ver, version)
                 }
             } else {
                 continue;
             };
-            output.push_str(&format!("[{}]: {}\n", version, url));
+            output.push_str(&format!("[{}]: {}\n", label, url));
         }
     }
-    if !output.ends_with("\n") {
-        output.push_str("\n");
-    }
-    return output;
-    // // Format the markdown using comrak's format_commonmark formatter
-    // let options = ComrakOptions::default();
-    // let arena = comrak::Arena::new();
-    // let root = comrak::parse_document(&arena, &output, &options);
-    // let mut buf = Vec::new();
-    // comrak::format_commonmark(root, &options, &mut buf).unwrap();
-    // String::from_utf8(buf).unwrap()
+    output.truncate(output.trim_end().len());
+    output.push('\n');
+    output
 }
 
-fn extract_header(original: &str) -> Option<String> {
-    // Find the first h2 (##) and take everything before it
-    if let Some(idx) = original.find("\n## ") {
-        Some(original[..idx].trim_end().to_string())
-    } else {
-        Some(original.trim_end().to_string())
+/// Moves a section's lines into `kept`: always for text before the first category heading
+/// (`header` is `None`), and for a category only when it has content.
+fn keep_section<'a>(header: Option<&'a str>, lines: &mut Vec<&'a str>, kept: &mut Vec<&'a str>) {
+    match header {
+        None => kept.append(lines),
+        Some(header) if lines.iter().any(|line| !line.trim().is_empty()) => {
+            kept.push(header);
+            kept.append(lines);
+        }
+        Some(_) => lines.clear(),
     }
+}
+
+/// Everything before the first release heading.
+fn extract_header<'a>(original: &'a str, first_release_title: Option<&str>) -> &'a str {
+    let mut scanner = MarkdownScanner::default();
+    let first_release_heading = lines_with_offsets(original).find(|(_, line)| {
+        scanner.is_markdown(line)
+            && line
+                .trim_start_matches(' ')
+                .strip_prefix("## ")
+                .is_some_and(|title| Some(title.trim()) == first_release_title)
+    });
+    match (first_release_heading, original.find("\n## ")) {
+        (Some((offset, _)), _) => &original[..offset],
+        (None, Some(idx)) => &original[..idx],
+        (None, None) => original,
+    }
+}
+
+/// Fails when formatting `original` into `rendered` would drop a line of content. Blank lines,
+/// release and category headings (which formatting rewrites, or drops when empty) and, when links
+/// are regenerated, the per-release link definitions are exempt.
+fn ensure_no_content_lost(
+    changelog: &IndexMap<&str, Release>,
+    original: &str,
+    rendered: &str,
+    links_regenerated: bool,
+) -> io::Result<()> {
+    let mut available: HashMap<&str, usize> = HashMap::new();
+    for line in rendered.lines() {
+        *available.entry(line.trim_end()).or_default() += 1;
+    }
+    let release_titles: HashSet<&str> = changelog.values().map(|release| release.title).collect();
+    let mut scanner = MarkdownScanner::default();
+    let lines: Vec<&str> = original.lines().collect();
+    for (index, line) in lines.iter().copied().enumerate() {
+        let text = line.trim_end();
+        let unindented = text.trim_start_matches(' ');
+        // Lines indented by four or more spaces are code, never headings or definitions.
+        let is_block = scanner.is_markdown(line) && text.len() - unindented.len() <= 3;
+        let managed_definition = if is_block && links_regenerated {
+            parse_link_definition(line)
+                .filter(|definition| is_managed_link_label(definition.label, changelog))
+        } else {
+            None
+        };
+        if managed_definition
+            .as_ref()
+            .is_some_and(|definition| !definition.single_line)
+        {
+            return Err(invalid_data(format!(
+                "Cannot regenerate the link definition {:?}: write it on a single line",
+                text
+            )));
+        }
+        if managed_definition.is_some()
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.trim_start().starts_with(['"', '\'', '(']))
+        {
+            return Err(invalid_data(format!(
+                "Cannot regenerate the link definition {:?}: put its title on the same line as the URL",
+                text
+            )));
+        }
+        let exempt = unindented.is_empty()
+            || (is_block && unindented.starts_with("### "))
+            || (is_block
+                && unindented
+                    .strip_prefix("## ")
+                    .is_some_and(|title| release_titles.contains(title.trim())))
+            || managed_definition.is_some();
+        if exempt {
+            continue;
+        }
+        match available.get_mut(text) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => {
+                return Err(invalid_data(format!(
+                    "Refusing to write CHANGELOG.md: formatting would drop the line {:?}",
+                    text
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1281,9 +1769,9 @@ All notable changes to this project will be documented in this file.
         let expected = r#"# Changelog
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## [Unreleased]
 
-## 1.0.0 - 2025-01-01
+## [1.0.0] - 2025-01-01
 
 ### Added
 
@@ -1374,13 +1862,13 @@ All notable changes to this project will be documented in this file.
 
         let expected = r#"# Changelog
 
-## Unreleased
+## [Unreleased]
 
 ### Added
 
 - stuff
 
-## 1.0.0
+## [1.0.0]
 
 ### Added
 
@@ -1406,7 +1894,7 @@ All notable changes to this project will be documented in this file.
 
         let expected = r#"# Changelog
 
-## 1.0.0 - 2025-02-06
+## [1.0.0] - 2025-02-06
 
 ### Added
 - Initial release
@@ -1463,7 +1951,7 @@ All notable changes to this project will be documented in this file.
         let content = fs::read_to_string(&changelog.path).unwrap();
         let expected = r#"# Changelog
 
-## Unreleased
+## [Unreleased]
 
 ### Added
 
@@ -1475,7 +1963,7 @@ All notable changes to this project will be documented in this file.
 
 - changed
 
-## 1.0.0 - 2000-01-01
+## [1.0.0] - 2000-01-01
 
 ### Added
 
@@ -1541,7 +2029,7 @@ Custom Header Line 2
         let content = fs::read_to_string(&changelog.path).unwrap();
         let expected = r#"# Changelog
 
-## Unreleased
+## [Unreleased]
 
 ### Added
 
@@ -1551,34 +2039,13 @@ Custom Header Line 2
 
 - something changed
 
-## 1.0.0 - 2000-01-01
+## [1.0.0] - 2000-01-01
 
 ### Added
 
 - something
 "#;
         assert_eq!(content, expected);
-    }
-
-    #[test]
-    fn test_remove_markdown_links() {
-        let content = r#"### Added
-- Feature A
-
-[0.1.0]: https://remove.me
-[example]: https://keep.me
-[1.0.0]: https://remove.me/too"#;
-
-        let versions = vec!["0.1.0".to_string(), "1.0.0".to_string()];
-        let result = remove_markdown_links(content, &versions);
-
-        assert_eq!(
-            result,
-            r#"### Added
-- Feature A
-
-[example]: https://keep.me"#
-        );
     }
 
     #[test]
@@ -1604,13 +2071,14 @@ Custom Header Line 2
         let changelog = parser.parse(input).unwrap();
         let markdown = changelog_to_markdown(&changelog, input, None);
 
-        // Verify the markdown link definitions are removed and regenerated correctly
-        assert!(!markdown.contains("//incorrect/link"));
+        // Managed link definitions are regenerated; the orphan [0.9.0] definition is kept as-is.
+        assert!(!markdown.contains("[Unreleased]: //incorrect/link"));
+        assert!(!markdown.contains("[1.0.0]: //incorrect/link"));
         assert!(
             markdown.contains("[Unreleased]: https://github.com/owner/repo/compare/v1.0.0...HEAD")
         );
         assert!(markdown.contains("[1.0.0]: https://github.com/owner/repo/releases/tag/v1.0.0"));
-        assert!(!markdown.contains("[0.9.0]:")); // Versions not in changelog should be removed
+        assert!(markdown.contains("[0.9.0]: //incorrect/link"));
     }
 
     #[test]
@@ -1703,5 +2171,695 @@ Custom Header Line 2
         let parser = Parser::new();
         let parsed = parser.parse(&content).unwrap();
         assert!(parsed.contains_key("Unreleased"));
+    }
+
+    const BRACKETED_WITH_LINKS: &str = "# Changelog
+
+## [Unreleased]
+
+Intro prose.
+
+### Added
+
+- thing
+
+## [1.0.0] - 2026-01-01
+
+### Fixed
+
+- bug
+
+[Unreleased]: https://example.com/compare/v1.0.0...HEAD
+[1.0.0]: https://example.com/compare/v0.9.0...v1.0.0
+";
+
+    const BARE_WITHOUT_LINKS: &str = "# Changelog
+
+## Unreleased
+
+Intro prose.
+
+### Added
+
+- thing
+
+## 1.0.0 - 2026-01-01
+
+### Fixed
+
+- bug
+";
+
+    fn changelog_in_temp_dir(content: &str) -> (TempDir, Changelog) {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("CHANGELOG.md");
+        fs::write(&path, content).unwrap();
+        (temp_dir, Changelog { path: path.into() })
+    }
+
+    fn released(content: &str, version_or_type: &str) -> String {
+        let (_dir, changelog) = changelog_in_temp_dir(content);
+        changelog
+            .release(version_or_type, Some("2026-11-30"))
+            .unwrap();
+        fs::read_to_string(&changelog.path).unwrap()
+    }
+
+    fn formatted(content: &str) -> String {
+        let (_dir, changelog) = changelog_in_temp_dir(content);
+        changelog.fmt().unwrap();
+        fs::read_to_string(&changelog.path).unwrap()
+    }
+
+    #[test]
+    fn test_release_bracketed_keeps_content_and_advances_links() {
+        let expected = "# Changelog
+
+## [Unreleased]
+
+## [1.1.0] - 2026-11-30
+
+Intro prose.
+
+### Added
+
+- thing
+
+## [1.0.0] - 2026-01-01
+
+### Fixed
+
+- bug
+
+[Unreleased]: https://example.com/compare/v1.1.0...HEAD
+[1.1.0]: https://example.com/compare/v1.0.0...v1.1.0
+[1.0.0]: https://example.com/compare/v0.9.0...v1.0.0
+";
+        set_test_github_repo(None, None);
+        assert_eq!(released(BRACKETED_WITH_LINKS, "1.1.0"), expected);
+        // The repository's origin must not change what release writes.
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        assert_eq!(released(BRACKETED_WITH_LINKS, "1.1.0"), expected);
+    }
+
+    #[test]
+    fn test_release_bare_keeps_style_without_links() {
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        let expected = "# Changelog
+
+## Unreleased
+
+## 1.1.0 - 2026-11-30
+
+Intro prose.
+
+### Added
+
+- thing
+
+## 1.0.0 - 2026-01-01
+
+### Fixed
+
+- bug
+";
+        assert_eq!(released(BARE_WITHOUT_LINKS, "minor"), expected);
+    }
+
+    #[test]
+    fn test_release_preserves_line_endings_tag_prefix_and_other_lines() {
+        let input = [
+            "# Changelog",
+            "",
+            "See [keep a changelog][kac].",
+            "",
+            "## [Unreleased]",
+            "### Fixed",
+            "- fix",
+            "",
+            "## [2.0.0-rc.1]",
+            "",
+            "- first",
+            "",
+            "[link text](https://example.com) leads this paragraph.",
+            "",
+            "[kac]: https://keepachangelog.com",
+            "[unreleased]: https://git.example.com/o/r/-/compare/release/v2.0.0-rc.1...HEAD \"Unreleased changes\"",
+            "[2.0.0-rc.1]: https://git.example.com/o/r/-/tags/release/v2.0.0-rc.1",
+        ]
+        .join("\r\n");
+        let expected = [
+            "# Changelog",
+            "",
+            "See [keep a changelog][kac].",
+            "",
+            "## [Unreleased]",
+            "",
+            "## [2.0.0] - 2026-11-30",
+            "",
+            "### Fixed",
+            "- fix",
+            "",
+            "## [2.0.0-rc.1]",
+            "",
+            "- first",
+            "",
+            "[link text](https://example.com) leads this paragraph.",
+            "",
+            "[kac]: https://keepachangelog.com",
+            "[unreleased]: https://git.example.com/o/r/-/compare/release/v2.0.0...HEAD \"Unreleased changes\"",
+            "[2.0.0]: https://git.example.com/o/r/-/compare/release/v2.0.0-rc.1...release/v2.0.0",
+            "[2.0.0-rc.1]: https://git.example.com/o/r/-/tags/release/v2.0.0-rc.1",
+        ]
+        .join("\r\n");
+        assert_eq!(released(&input, "2.0.0"), expected);
+    }
+
+    #[test]
+    fn test_release_ignores_lookalikes_in_code_and_comments() {
+        let input = "# Changelog
+
+<!--
+[Unreleased]: https://decoy.example.com/compare/v9.9.9...HEAD
+-->
+
+## [Unreleased]
+
+### Added
+
+- docs example:
+
+  ```markdown
+  ## [Unreleased]
+
+  [Unreleased]: https://decoy.example.com/compare/v0.0.1...HEAD
+  ```
+
+## [1.0.0]
+
+- initial
+
+[Unreleased]: https://example.com/compare/v1.0.0...HEAD
+";
+        let output = released(input, "1.1.0");
+        let expected = input
+            .replacen(
+                "## [Unreleased]\n\n### Added",
+                "## [Unreleased]\n\n## [1.1.0] - 2026-11-30\n\n### Added",
+                1,
+            )
+            .replacen(
+                "[Unreleased]: https://example.com/compare/v1.0.0...HEAD\n",
+                "[Unreleased]: https://example.com/compare/v1.1.0...HEAD\n[1.1.0]: https://example.com/compare/v1.0.0...v1.1.0\n",
+                1,
+            );
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn test_release_compares_from_last_stable_across_prereleases() {
+        let input = "# Changelog
+
+## [Unreleased]
+
+- final
+
+## [2.0.0-alpha.1] - 2026-11-01
+
+- preview
+
+## [1.0.0] - 2026-10-01
+
+- stable
+
+[2.0.0-alpha.1]: https://example.com/compare/v1.0.0...v2.0.0-alpha.1
+[Unreleased]: https://example.com/compare/v1.0.0...HEAD
+[1.0.0]: https://example.com/releases/tag/v1.0.0
+";
+        let expected = input
+            .replacen(
+                "## [Unreleased]\n\n",
+                "## [Unreleased]\n\n## [2.0.0] - 2026-11-30\n\n",
+                1,
+            )
+            .replacen(
+                "[Unreleased]: https://example.com/compare/v1.0.0...HEAD\n",
+                "[Unreleased]: https://example.com/compare/v2.0.0...HEAD\n[2.0.0]: https://example.com/compare/v1.0.0...v2.0.0\n",
+                1,
+            );
+        assert_eq!(released(input, "2.0.0"), expected);
+    }
+
+    #[test]
+    fn test_release_first_version_from_generated_release_link() {
+        let input = "# Changelog
+
+## [Unreleased]
+
+### Added
+
+- everything
+
+[Unreleased]: https://github.com/owner/repo/releases/tag/vUnreleased
+";
+        let expected = "# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-30
+
+### Added
+
+- everything
+
+[Unreleased]: https://github.com/owner/repo/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/owner/repo/releases/tag/v0.1.0
+";
+        assert_eq!(released(input, "0.1.0"), expected);
+    }
+
+    #[test]
+    fn test_release_heading_at_end_of_file() {
+        assert_eq!(
+            released("# Changelog\n\n## Unreleased", "0.1.0"),
+            "# Changelog\n\n## Unreleased\n\n## 0.1.0 - 2026-11-30"
+        );
+        assert_eq!(
+            released("# Changelog\n\n## Unreleased\n", "0.1.0"),
+            "# Changelog\n\n## Unreleased\n\n## 0.1.0 - 2026-11-30\n"
+        );
+    }
+
+    #[test]
+    fn test_release_errors_leave_file_untouched() {
+        let with_links = |unreleased_link: &str| {
+            BRACKETED_WITH_LINKS.replace(
+                "[Unreleased]: https://example.com/compare/v1.0.0...HEAD",
+                unreleased_link,
+            )
+        };
+        let cases = [
+            ("version exists", BRACKETED_WITH_LINKS.to_string(), "1.0.0", "2026-11-30"),
+            (
+                "link without compare path",
+                with_links("[Unreleased]: https://example.com/commits/HEAD"),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "link compares from a stale version",
+                with_links("[Unreleased]: https://example.com/compare/v0.9.0...HEAD"),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "link version only shares a suffix",
+                with_links("[Unreleased]: https://example.com/compare/v11.0.0...HEAD"),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "duplicate unreleased link",
+                with_links(
+                    "[Unreleased]: https://example.com/compare/v1.0.0...HEAD\n[unreleased]: https://example.com/compare/v1.0.0...HEAD",
+                ),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "destination on the next line",
+                with_links("[Unreleased]:\n  https://example.com/compare/v1.0.0...HEAD"),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "link title continues on the next line",
+                with_links("[Unreleased]: https://example.com/compare/v1.0.0...HEAD \"Unreleased\nchanges\""),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "new version already has a link",
+                with_links("[1.1.0]: https://example.com/elsewhere"),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "unreleased heading only inside a tilde fence",
+                "# Changelog\n\n## [1.0.0]\n\n- template:\n\n  ~~~markdown\n  ## [Unreleased]\n  ~~~\n".to_string(),
+                "1.1.0",
+                "2026-11-30",
+            ),
+            (
+                "multi-line date",
+                BRACKETED_WITH_LINKS.to_string(),
+                "1.1.0",
+                "2026-11-30\n## [9.9.9]",
+            ),
+        ];
+        for (name, input, version, date) in cases {
+            let (_dir, changelog) = changelog_in_temp_dir(&input);
+            assert!(
+                changelog.release(version, Some(date)).is_err(),
+                "expected an error for: {name}"
+            );
+            assert_eq!(
+                fs::read_to_string(&changelog.path).unwrap(),
+                input,
+                "file changed for: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fmt_keeps_bracketed_headings_links_and_prose() {
+        set_test_github_repo(None, None);
+        assert_eq!(formatted(BRACKETED_WITH_LINKS), BRACKETED_WITH_LINKS);
+    }
+
+    #[test]
+    fn test_fmt_keeps_bare_headings_and_prose() {
+        set_test_github_repo(None, None);
+        assert_eq!(formatted(BARE_WITHOUT_LINKS), BARE_WITHOUT_LINKS);
+    }
+
+    #[test]
+    fn test_fmt_keeps_fenced_lines_and_files_without_a_title() {
+        set_test_github_repo(None, None);
+        let input = "## [Unreleased]
+
+### Added
+
+- example:
+
+  ```
+  ## Example
+  ### Added
+  ### Changed
+  ```
+
+- indented:
+
+      ### Example
+      ### Other
+
+## [1.0.0]
+
+Released without categories.
+";
+        assert_eq!(formatted(input), input);
+    }
+
+    #[test]
+    fn test_fmt_github_mode_regenerates_version_links_only() {
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        let input = "# Changelog
+
+## Unreleased
+
+Intro prose.
+
+### Added
+
+- thing
+
+## 1.0.0 - 2026-01-01 - LTS
+
+### Fixed
+
+- bug
+
+[kac]: https://keepachangelog.com
+[0.9.0]: https://example.com/orphan
+[1.0.0]: https://example.com/stale
+";
+        let expected = "# Changelog
+
+## [Unreleased]
+
+Intro prose.
+
+### Added
+
+- thing
+
+## [1.0.0] - 2026-01-01 - LTS
+
+### Fixed
+
+- bug
+
+[kac]: https://keepachangelog.com
+[0.9.0]: https://example.com/orphan
+
+[Unreleased]: https://github.com/owner/repo/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/owner/repo/releases/tag/v1.0.0
+";
+        let output = formatted(input);
+        assert_eq!(output, expected);
+        assert_eq!(formatted(&output), expected);
+    }
+
+    #[test]
+    fn test_fmt_refuses_to_drop_unparsed_sections() {
+        set_test_github_repo(None, None);
+        let input = "# Changelog
+
+## [Unreleased]
+
+- thing
+
+## Notes
+
+Not a release, so the parser skips this paragraph.
+
+## [1.0.0]
+
+- initial
+";
+        let (_dir, changelog) = changelog_in_temp_dir(input);
+        assert!(changelog.fmt().is_err());
+        assert_eq!(fs::read_to_string(&changelog.path).unwrap(), input);
+    }
+
+    #[test]
+    fn test_add_keeps_prose_and_links() {
+        set_test_github_repo(None, None);
+        let (_dir, changelog) = changelog_in_temp_dir(BRACKETED_WITH_LINKS);
+        changelog
+            .add("another", &ChangeType::Added, None, None, &[], false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&changelog.path).unwrap(),
+            BRACKETED_WITH_LINKS.replace("- thing\n", "- thing\n- another\n")
+        );
+    }
+
+    #[test]
+    fn test_release_link_edge_forms() {
+        // Comment opener quoted in inline code, angle-bracketed destination.
+        let input = "# Changelog
+
+## [Unreleased]
+
+- escape `<!--` in notes
+
+## [1.0.0]
+
+- initial
+
+[Unreleased]: <https://example.com/compare/v1.0.0...HEAD>
+";
+        let expected = input
+            .replacen(
+                "## [Unreleased]\n\n",
+                "## [Unreleased]\n\n## [1.1.0] - 2026-11-30\n\n",
+                1,
+            )
+            .replacen(
+                "[Unreleased]: <https://example.com/compare/v1.0.0...HEAD>\n",
+                "[Unreleased]: <https://example.com/compare/v1.1.0...HEAD>\n[1.1.0]: <https://example.com/compare/v1.0.0...v1.1.0>\n",
+                1,
+            );
+        assert_eq!(released(input, "1.1.0"), expected);
+
+        // Labels match after trimming; angle-bracketed destinations may contain spaces.
+        let input = "# Changelog
+
+## [Unreleased]
+
+- next
+
+## [1.0.0]
+
+- initial
+
+[ Unreleased ]: <https://example.com/a b/compare/v1.0.0...HEAD>
+";
+        assert!(released(input, "1.1.0").ends_with(
+            "[ Unreleased ]: <https://example.com/a b/compare/v1.1.0...HEAD>\n[1.1.0]: <https://example.com/a b/compare/v1.0.0...v1.1.0>\n"
+        ));
+
+        // A line starting with a triple-backtick code span does not open a fence.
+        let input = "# Changelog
+
+## [Unreleased]
+
+- next
+
+## [1.0.0]
+
+```inline``` code span
+
+[Unreleased]: https://example.com/compare/v1.0.0...HEAD
+";
+        assert!(released(input, "1.1.0").ends_with(
+            "[Unreleased]: https://example.com/compare/v1.1.0...HEAD\n[1.1.0]: https://example.com/compare/v1.0.0...v1.1.0\n"
+        ));
+
+        // The tag is the longest version it ends with.
+        let input = "# Changelog
+
+## [Unreleased]
+
+- next
+
+## [2.0.0-1.0.0]
+
+- odd
+
+## [1.0.0]
+
+- initial
+
+[Unreleased]: https://example.com/compare/v2.0.0-1.0.0...HEAD
+";
+        assert!(released(input, "2.0.1").ends_with(
+            "[Unreleased]: https://example.com/compare/v2.0.1...HEAD\n[2.0.1]: https://example.com/compare/v2.0.0-1.0.0...v2.0.1\n"
+        ));
+    }
+
+    #[test]
+    fn test_fmt_github_mode_labels_and_lookalikes() {
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        let input = "# Changelog
+
+## Unreleased
+
+[Unreleased]: cannot be deployed before QA approval.
+
+## v1.0.0 - 2024-04-04
+
+- initial
+";
+        let expected = "# Changelog
+
+## [Unreleased]
+
+[Unreleased]: cannot be deployed before QA approval.
+
+## [v1.0.0] - 2024-04-04
+
+- initial
+
+[Unreleased]: https://github.com/owner/repo/compare/v1.0.0...HEAD
+[v1.0.0]: https://github.com/owner/repo/releases/tag/v1.0.0
+";
+        assert_eq!(formatted(input), expected);
+
+        // Labels come from the heading up to its closing bracket; other definitions are kept.
+        let input = "# Changelog
+
+## [v2.0.0] (2025-01-01)
+
+- see [1.0.0]
+
+[1.0.0]: https://example.com/independent
+";
+        let expected = "# Changelog
+
+## [v2.0.0] (2025-01-01)
+
+- see [1.0.0]
+
+[1.0.0]: https://example.com/independent
+
+[v2.0.0]: https://github.com/owner/repo/releases/tag/v2.0.0
+";
+        assert_eq!(formatted(input), expected);
+    }
+
+    #[test]
+    fn test_fmt_preamble_title_and_definitions() {
+        set_test_github_repo(None, None);
+        let h2_title = "## Changelog
+
+Introduction.
+
+## [Unreleased]
+
+- thing
+";
+        assert_eq!(formatted(h2_title), h2_title);
+
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        let input = "# Changelog
+
+[Unreleased]: https://example.com/stale
+
+## [Unreleased]
+
+- thing
+
+## [1.0.0]
+
+- initial
+";
+        let expected = "# Changelog
+
+## [Unreleased]
+
+- thing
+
+## [1.0.0]
+
+- initial
+
+[Unreleased]: https://github.com/owner/repo/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/owner/repo/releases/tag/v1.0.0
+";
+        assert_eq!(formatted(input), expected);
+    }
+
+    #[test]
+    fn test_fmt_refuses_unsafe_rewrites() {
+        let cases = [
+            (
+                "managed definition with its title on the next line",
+                Some(("owner".to_string(), "repo".to_string())),
+                "# Changelog\n\n## [Unreleased]\n\n- thing\n\n[Unreleased]: https://example.com/compare/v1.0.0...HEAD\n  \"Title\"\n",
+            ),
+            (
+                "managed definition whose title continues on the next line",
+                Some(("owner".to_string(), "repo".to_string())),
+                "# Changelog\n\n## [Unreleased]\n\n- thing\n\n[Unreleased]: https://example.com/compare/v1.0.0...HEAD \"Unreleased\nchanges\"\n",
+            ),
+            (
+                "multi-line managed definition",
+                Some(("owner".to_string(), "repo".to_string())),
+                "# Changelog\n\n## [Unreleased]\n\n- thing\n\n[Unreleased]:\n  https://example.com/compare/v1.0.0...HEAD\n",
+            ),
+        ];
+        for (name, github, input) in cases {
+            let (owner, repo) = github.unzip();
+            set_test_github_repo(owner, repo);
+            let (_dir, changelog) = changelog_in_temp_dir(input);
+            assert!(changelog.fmt().is_err(), "expected an error for: {name}");
+            assert_eq!(
+                fs::read_to_string(&changelog.path).unwrap(),
+                input,
+                "file changed for: {name}"
+            );
+        }
     }
 }
