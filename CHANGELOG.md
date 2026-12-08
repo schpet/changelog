@@ -7,6 +7,9 @@
 - support multiline changelog entries
 - `release` now only inserts the new version heading and advances the `[Unreleased]` compare link, instead of rewriting the file: heading brackets, link definitions and prose under the unreleased heading are kept
 - `fmt` and `add` no longer strip heading brackets, delete link definitions, or drop prose before the first `###` section, and refuse to write if formatting would lose a line
+- `add --attribute-pr` fails when it cannot find the GitHub repository or the commit's PR, instead of adding the entry without credit
+- regenerated compare links keep an existing link for a release, and compare `[Unreleased]` and stable releases with the previous stable release rather than a prerelease
+- `add` no longer shows the previous last entry as removed and re-added in its diff
 
 ## [1.0.0] - 2025-02-17
 
