@@ -114,8 +114,9 @@ fn get_github_token() -> Option<String> {
     None
 }
 
-/// Look up the PR associated with a commit via GitHub API
-fn lookup_pr_for_commit(owner: &str, repo: &str, commit_sha: &str) -> Option<PrCredit> {
+/// Look up the PR associated with a commit via GitHub API.
+/// `Ok(None)` means GitHub knows of no PR for the commit; a failed request is an error.
+fn lookup_pr_for_commit(owner: &str, repo: &str, commit_sha: &str) -> io::Result<Option<PrCredit>> {
     let url = format!(
         "https://api.github.com/repos/{}/{}/commits/{}/pulls",
         owner, repo, commit_sha
@@ -132,19 +133,50 @@ fn lookup_pr_for_commit(owner: &str, repo: &str, commit_sha: &str) -> Option<PrC
         request = request.header("Authorization", format!("token {}", token));
     }
 
-    let response = request.send().ok()?;
+    let response = request.send().map_err(|e| {
+        io::Error::other(format!(
+            "Failed to look up the PR for commit {commit_sha} in {owner}/{repo}: {e}"
+        ))
+    })?;
 
-    if !response.status().is_success() {
-        return None;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(io::Error::other(format!(
+            "Failed to look up the PR for commit {commit_sha} in {owner}/{repo}: GitHub returned {status}"
+        )));
     }
 
-    let prs: Vec<GitHubPullRequest> = response.json().ok()?;
+    let prs: Vec<GitHubPullRequest> = response.json().map_err(|e| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Failed to read GitHub's PR list for commit {commit_sha}: {e}"),
+        )
+    })?;
 
     // Return the first (most recent) PR if any exist
-    prs.into_iter().next().map(|pr| PrCredit {
+    Ok(prs.into_iter().next().map(|pr| PrCredit {
         number: pr.number,
         url: pr.html_url,
         author: pr.user.login,
+    }))
+}
+
+/// The PR credit for `--attribute-pr`. Attribution was asked for, so failing to
+/// find the repository or the PR is an error rather than an entry without credit.
+fn pr_credit_for_commit(commit_sha: &str) -> io::Result<PrCredit> {
+    let (owner, repo) = infer_github_repo().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::NotFound,
+            "Could not determine the GitHub repository from the \"origin\" remote of the git repository here, which --attribute-pr needs",
+        )
+    })?;
+    lookup_pr_for_commit(&owner, &repo, commit_sha)?.ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "No pull request in {owner}/{repo} contains commit {commit_sha}; leave out --attribute-pr for commits without one"
+            ),
+        )
     })
 }
 
@@ -246,12 +278,12 @@ impl Changelog {
 
         let old_version = old_changelog
             .get(version_key)
-            .map(|r| format!("## {}\n\n{}", r.title, r.notes.trim()))
+            .map(|r| format!("## {}\n\n{}\n", r.title, r.notes.trim()))
             .unwrap_or_default();
 
         let new_version = new_changelog
             .get(version_key)
-            .map(|r| format!("## {}\n\n{}", r.title, r.notes.trim()))
+            .map(|r| format!("## {}\n\n{}\n", r.title, r.notes.trim()))
             .unwrap_or_default();
 
         let diff = TextDiff::from_lines(&old_version, &new_version);
@@ -330,22 +362,12 @@ impl Changelog {
         let excluded_users = normalize_excluded_users(exclude_users);
 
         // Build the final description, potentially with PR credit
-        let final_description = if let Some(commit_sha) = commit {
-            if let Some((owner, repo)) = infer_github_repo() {
-                if let Some(credit) = lookup_pr_for_commit(&owner, &repo, commit_sha) {
-                    format_description_with_pr_credit(description, &credit, &excluded_users)
-                } else {
-                    // PR lookup failed, use description as-is
-                    eprintln!("Warning: Could not find PR for commit {}", commit_sha);
-                    description.to_string()
-                }
-            } else {
-                // Not a GitHub repo, use description as-is
-                eprintln!("Warning: Could not determine GitHub repository");
-                description.to_string()
+        let final_description = match commit {
+            Some(commit_sha) => {
+                let credit = pr_credit_for_commit(commit_sha)?;
+                format_description_with_pr_credit(description, &credit, &excluded_users)
             }
-        } else {
-            description.to_string()
+            None => description.to_string(),
         };
 
         let content = fs::read_to_string(&self.path)?;
@@ -1444,6 +1466,27 @@ fn bracketed_title(title: &str) -> String {
     }
 }
 
+/// Whether a release version is a SemVer prerelease, such as `4.0.0-alpha.3`.
+fn is_prerelease(version: &str) -> bool {
+    semver::Version::parse(version.trim_start_matches('v'))
+        .is_ok_and(|version| !version.pre.is_empty())
+}
+
+/// The destinations of the single-line link definitions in `original`, by lowercased label.
+fn existing_link_destinations(original: &str) -> HashMap<String, String> {
+    let mut scanner = MarkdownScanner::default();
+    original
+        .lines()
+        .filter(|line| scanner.is_markdown(line))
+        .filter_map(|line| {
+            let definition = parse_link_definition(line)?;
+            let destination = line.get(definition.destination.clone())?;
+            (definition.single_line && !destination.starts_with('<'))
+                .then(|| (definition.label.to_lowercase(), destination.to_string()))
+        })
+        .collect()
+}
+
 fn changelog_to_markdown(
     changelog: &IndexMap<&str, Release>,
     original: &str,
@@ -1499,21 +1542,42 @@ fn changelog_to_markdown(
     }
 
     if add_links && !version_links.is_empty() {
+        let existing = existing_link_destinations(original);
         output.truncate(output.trim_end().len());
         output.push_str("\n\n");
         for (i, (label, version)) in version_links.iter().enumerate() {
             let url = if let Some((owner, repo)) = infer_github_repo() {
                 let base = format!("https://github.com/{}/{}", owner, repo);
-                if i + 1 >= version_links.len() {
-                    // For first release, link to the release tag
-                    format!("{}/releases/tag/v{}", base, version)
-                } else if *version == "Unreleased" {
-                    // For unreleased, compare with latest version
-                    format!("{}/compare/v{}...HEAD", base, version_links[i + 1].1)
+                let older = &version_links[i + 1..];
+                // A prerelease compares with the release before it. Unreleased and stable
+                // releases compare with the previous stable release, as their notes cover
+                // everything since it.
+                let previous = if is_prerelease(version) {
+                    older.first()
                 } else {
-                    // For other versions, compare with previous version
-                    let prev_ver = format!("v{}", version_links[i + 1].1);
-                    format!("{}/compare/{}...v{}", base, prev_ver, version)
+                    older
+                        .iter()
+                        .find(|(_, older_version)| !is_prerelease(older_version))
+                        .or(older.first())
+                };
+                match previous {
+                    // For first release, link to the release tag
+                    None => format!("{}/releases/tag/v{}", base, version),
+                    Some((_, previous)) if *version == "Unreleased" => {
+                        format!("{}/compare/v{}...HEAD", base, previous)
+                    }
+                    Some((_, previous)) => {
+                        // Keep a compare link someone chose for this release, such as one
+                        // from a prerelease the changelog has no heading for.
+                        let compare = format!("{}/compare/", base);
+                        let target = format!("...v{}", version);
+                        match existing.get(&label.to_lowercase()) {
+                            Some(url) if url.starts_with(&compare) && url.ends_with(&target) => {
+                                url.clone()
+                            }
+                            _ => format!("{}v{}{}", compare, previous, target),
+                        }
+                    }
                 }
             } else {
                 continue;
@@ -2618,6 +2682,76 @@ Intro prose.
         let output = formatted(input);
         assert_eq!(output, expected);
         assert_eq!(formatted(&output), expected);
+    }
+
+    #[test]
+    fn test_fmt_github_mode_links_stable_releases_past_prereleases() {
+        set_test_github_repo(Some("owner".to_string()), Some("repo".to_string()));
+        let input = "# Changelog
+
+## [Unreleased]
+
+- next
+
+## [2.0.0] - 2026-02-01
+
+- stable
+
+## [2.0.0-alpha.3] - 2026-01-20
+
+- third alpha
+
+## [2.0.0-alpha.1] - 2026-01-10
+
+- first alpha
+
+## [1.0.0] - 2026-01-01
+
+- initial
+
+[2.0.0-alpha.3]: https://github.com/owner/repo/compare/v2.0.0-alpha.2...v2.0.0-alpha.3
+[2.0.0]: https://github.com/owner/repo/compare/v2.0.0-alpha.3...v2.0.0
+";
+        let expected = "# Changelog
+
+## [Unreleased]
+
+- next
+
+## [2.0.0] - 2026-02-01
+
+- stable
+
+## [2.0.0-alpha.3] - 2026-01-20
+
+- third alpha
+
+## [2.0.0-alpha.1] - 2026-01-10
+
+- first alpha
+
+## [1.0.0] - 2026-01-01
+
+- initial
+
+[Unreleased]: https://github.com/owner/repo/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/owner/repo/compare/v2.0.0-alpha.3...v2.0.0
+[2.0.0-alpha.3]: https://github.com/owner/repo/compare/v2.0.0-alpha.2...v2.0.0-alpha.3
+[2.0.0-alpha.1]: https://github.com/owner/repo/compare/v1.0.0...v2.0.0-alpha.1
+[1.0.0]: https://github.com/owner/repo/releases/tag/v1.0.0
+";
+        let output = formatted(input);
+        assert_eq!(output, expected);
+        assert_eq!(formatted(&output), expected);
+
+        // Without links to keep, a stable release compares with the previous stable one.
+        let without_links = input.split("\n[").next().expect("input has links");
+        let regenerated = formatted(&format!("{}\n", without_links));
+        assert!(regenerated
+            .contains("[2.0.0]: https://github.com/owner/repo/compare/v1.0.0...v2.0.0\n"));
+        assert!(regenerated.contains(
+            "[2.0.0-alpha.3]: https://github.com/owner/repo/compare/v2.0.0-alpha.1...v2.0.0-alpha.3\n"
+        ));
     }
 
     #[test]
